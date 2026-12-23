@@ -6,11 +6,11 @@
 // session and seeds the in-session search with the same query.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Search, X, Loader2, MessageSquare } from 'lucide-react';
+import { Search, X, Loader2, MessageSquare, Folder } from 'lucide-react';
 import { api } from '../api';
 import { highlightSnippet } from '../utils/highlight';
 import { groupHitsBySession } from '../utils/searchGroups';
-import type { SearchHit, SearchSessionGroup } from '../types';
+import type { SearchHit } from '../types';
 import { cn } from '../lib/utils';
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -29,7 +29,26 @@ interface SidebarSearchProps {
   query: string;
   onQueryChange: (query: string) => void;
   /** Open a session and focus the matched message at `focusTs`. */
-  onOpenResult: (group: SearchSessionGroup, focusTs: number | null) => void;
+  onOpenResult: (
+    target: { provider: string; sessionId: string; sessionKey: string },
+    focusTs: number | null,
+  ) => void;
+  /**
+   * Session key (`provider::sessionId`) → the directory the session belongs to.
+   *
+   * The search index stores text, not project layout, so the directory is
+   * looked up from the sessions already loaded. Showing it lets a result be
+   * judged before opening: the same title exists in several projects.
+   */
+  projectByKey?: ReadonlyMap<string, string>;
+  /**
+   * Session key → the top-level conversation it belongs to. A subagent
+   * session's hits are folded into its parent's group; clicking still opens
+   * the session the message actually lives in.
+   */
+  rootByKey?: ReadonlyMap<string, string>;
+  /** Session key → display title (parent title for a folded group). */
+  titleByKey?: ReadonlyMap<string, string>;
   /** Rendered when there is no query, so the sidebar can show its normal list. */
   children: React.ReactNode;
 }
@@ -40,7 +59,7 @@ function formatTime(ts: number | null | undefined): string {
 }
 
 /** One matching message inside a conversation. */
-function HitRow({ hit, onOpen }: { hit: SearchHit; onOpen: () => void }) {
+function HitRow({ hit, origin, onOpen }: { hit: SearchHit; origin?: string | null; onOpen: () => void }) {
   const segments = useMemo(
     () => highlightSnippet(hit.snippet, hit.matchStart, hit.matchLen),
     [hit.snippet, hit.matchStart, hit.matchLen],
@@ -62,6 +81,11 @@ function HitRow({ hit, onOpen }: { hit: SearchHit; onOpen: () => void }) {
         >
           {hit.role}
         </span>
+        {origin && (
+          <span className="text-[9px] text-sky-600 dark:text-sky-400 truncate" title={origin}>
+            ↳ {origin}
+          </span>
+        )}
         {hit.ts != null && (
           <span className="text-[9px] text-muted-foreground/60 truncate">{formatTime(hit.ts)}</span>
         )}
@@ -81,7 +105,7 @@ function HitRow({ hit, onOpen }: { hit: SearchHit; onOpen: () => void }) {
   );
 }
 
-export function SidebarSearch({ providers, query, onQueryChange, onOpenResult, children }: SidebarSearchProps) {
+export function SidebarSearch({ providers, query, onQueryChange, onOpenResult, projectByKey, rootByKey, titleByKey, children }: SidebarSearchProps) {
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -136,7 +160,14 @@ export function SidebarSearch({ providers, query, onQueryChange, onOpenResult, c
     };
   }, [trimmed, providers]);
 
-  const groups = useMemo(() => groupHitsBySession(hits), [hits]);
+  const groups = useMemo(
+    () =>
+      groupHitsBySession(hits, {
+        rootOf: rootByKey ? (key) => rootByKey.get(key) ?? key : undefined,
+        titleOf: titleByKey ? (key) => titleByKey.get(key) : undefined,
+      }),
+    [hits, rootByKey, titleByKey],
+  );
   const totalMatches = hits.length;
 
   const toggleExpanded = useCallback((key: string) => {
@@ -225,6 +256,24 @@ export function SidebarSearch({ providers, query, onQueryChange, onOpenResult, c
                             {group.hits.length} match{group.hits.length === 1 ? '' : 'es'}
                             {group.latestTs != null ? ` · ${formatTime(group.latestTs)}` : ''}
                           </div>
+                          {(() => {
+                            const dir = projectByKey?.get(group.sessionKey);
+                            if (!dir) return null;
+                            return (
+                              <div
+                                // The design-token colours (`text-muted-foreground`)
+                                // are not wired into Tailwind here, so the line
+                                // inherits the body colour and disappears behind the
+                                // title. An explicit palette colour is what makes
+                                // the directory readable at 9px.
+                                className="mt-0.5 flex items-center gap-1 text-[9px] text-yellow-600 dark:text-yellow-400 min-w-0"
+                                title={dir}
+                              >
+                                <Folder className="size-2.5 shrink-0" />
+                                <span className="truncate">{dir}</span>
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                     </button>
@@ -235,7 +284,25 @@ export function SidebarSearch({ providers, query, onQueryChange, onOpenResult, c
                         <HitRow
                           key={`${hit.sessionKey}-${hit.ts ?? 0}-${i}`}
                           hit={hit}
-                          onOpen={() => onOpenResult(group, hit.ts ?? null)}
+                          // A subagent session's hit folds into the parent's
+                          // group; label which subagent it came from.
+                          origin={
+                            hit.sessionKey === group.sessionKey
+                              ? null
+                              : (titleByKey?.get(hit.sessionKey) ?? hit.title ?? null)
+                          }
+                          onOpen={() =>
+                            // Open the session the message is actually in, not
+                            // the parent whose heading it's listed under.
+                            onOpenResult(
+                              {
+                                provider: hit.provider,
+                                sessionId: hit.sessionId,
+                                sessionKey: hit.sessionKey,
+                              },
+                              hit.ts ?? null,
+                            )
+                          }
                         />
                       ))}
                       {!isOpen && group.hits.length > 2 && (

@@ -117,6 +117,8 @@ export interface SessionMeta {
   summary?: string | null;
   projectDir?: string | null;
   projectGroup?: string | null;
+  /** The session that spawned this one (OpenCode subagent sessions). */
+  parentSessionId?: string | null;
   createdAt?: number | null;
   lastActiveAt?: number | null;
   sourcePath?: string | null;

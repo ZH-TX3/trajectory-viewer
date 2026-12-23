@@ -120,4 +120,51 @@ describe('groupHitsBySession', () => {
   it('returns nothing for no hits', () => {
     expect(groupHitsBySession([])).toEqual([]);
   });
+
+  // OpenCode records a subagent run as its own session. Its hits fold into
+  // the conversation that spawned it instead of reading as its own result.
+  it('folds a child session hit into its parent group', () => {
+    const rootOf = (key: string) => (key === 'opencode::kid' ? 'opencode::root' : key);
+    const groups = groupHitsBySession(
+      [
+        hit({ sessionKey: 'opencode::root', provider: 'opencode', sessionId: 'root', title: 'Main', ts: 100 }),
+        hit({ sessionKey: 'opencode::kid', provider: 'opencode', sessionId: 'kid', title: 'Subagent @x', ts: 900 }),
+      ],
+      { rootOf },
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].sessionKey).toBe('opencode::root');
+    expect(groups[0].provider).toBe('opencode');
+    expect(groups[0].sessionId).toBe('root');
+    expect(groups[0].title).toBe('Main');
+    expect(groups[0].hits.map((h) => h.sessionKey)).toEqual([
+      'opencode::kid',
+      'opencode::root',
+    ]);
+    // The child hit still knows where it lives, so opening it lands there.
+    expect(groups[0].hits[0].sessionKey).toBe('opencode::kid');
+  });
+
+  it('uses the parent title lookup for a group known only from child hits', () => {
+    const rootOf = (key: string) => (key === 'opencode::kid' ? 'opencode::root' : key);
+    const titleOf = (key: string) => (key === 'opencode::root' ? 'Parent title' : undefined);
+    const groups = groupHitsBySession(
+      [hit({ sessionKey: 'opencode::kid', provider: 'opencode', sessionId: 'kid', title: 'Subagent', ts: 500 })],
+      { rootOf, titleOf },
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].sessionKey).toBe('opencode::root');
+    expect(groups[0].title).toBe('Parent title');
+  });
+
+  // A child's title must not become the parent's heading when the lookup has
+  // nothing for the parent.
+  it('does not adopt a child hit title as the parent heading', () => {
+    const rootOf = (key: string) => (key === 'opencode::kid' ? 'opencode::root' : key);
+    const groups = groupHitsBySession(
+      [hit({ sessionKey: 'opencode::kid', provider: 'opencode', sessionId: 'kid', title: 'Subagent @x', ts: 500 })],
+      { rootOf },
+    );
+    expect(groups[0].title).toBe('');
+  });
 });

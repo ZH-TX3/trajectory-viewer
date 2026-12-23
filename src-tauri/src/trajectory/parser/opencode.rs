@@ -769,9 +769,21 @@ fn scan_sessions_sqlite(base: &Path) -> Vec<SessionMeta> {
         Err(_) => return Vec::new(),
     };
 
-    let stmt = match conn.prepare(
-        "SELECT id, title, directory, time_created, time_updated FROM session ORDER BY time_updated DESC",
-    ) {
+    // Older OpenCode databases (and test fixtures) predate `parent_id`, and a
+    // missing column fails the whole prepare — so the column is probed first
+    // and read as NULL when absent.
+    let has_parent_id = conn
+        .prepare("PRAGMA table_info(session)")
+        .and_then(|mut probe| {
+            let names = probe.query_map([], |row| row.get::<_, String>(1))?;
+            Ok(names.flatten().any(|name| name == "parent_id"))
+        })
+        .unwrap_or(false);
+    let parent_column = if has_parent_id { "parent_id" } else { "NULL" };
+
+    let stmt = match conn.prepare(&format!(
+        "SELECT id, title, directory, time_created, time_updated, {parent_column} FROM session ORDER BY time_updated DESC"
+    )) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -785,14 +797,15 @@ fn scan_sessions_sqlite(base: &Path) -> Vec<SessionMeta> {
         let directory: String = row.get(2)?;
         let created: i64 = row.get(3)?;
         let updated: i64 = row.get(4)?;
-        Ok((session_id, title, directory, created, updated))
+        let parent: Option<String> = row.get(5)?;
+        Ok((session_id, title, directory, created, updated, parent))
     }) {
         Ok(rows) => rows,
         Err(_) => return Vec::new(),
     };
 
     iter.flatten()
-        .map(|(session_id, title, directory, created, updated)| {
+        .map(|(session_id, title, directory, created, updated, parent)| {
             let display_title = if title.is_empty() {
                 path_basename(&directory)
             } else {
@@ -811,6 +824,9 @@ fn scan_sessions_sqlite(base: &Path) -> Vec<SessionMeta> {
                 summary: display_title,
                 project_dir,
                 project_group,
+                // A subagent session: the sidebar nests it under this parent
+                // instead of listing it as another conversation.
+                parent_session_id: parent.filter(|p| !p.is_empty()),
                 created_at: Some(created),
                 last_active_at: Some(updated),
                 source_path: Some(format!("sqlite:{db_display}:{session_id}")),
@@ -847,6 +863,14 @@ fn parse_session_meta(storage: &Path, path: &Path) -> Option<SessionMeta> {
         .and_then(|t| t.get("updated"))
         .and_then(|v| v.as_i64());
 
+    // JSON storage spells it `parentID`; the SQLite column is `parent_id`.
+    let parent_session_id = value
+        .get("parentID")
+        .or_else(|| value.get("parent_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
     let display_title = title.or_else(|| {
         directory
             .as_deref()
@@ -868,6 +892,7 @@ fn parse_session_meta(storage: &Path, path: &Path) -> Option<SessionMeta> {
         summary,
         project_dir: directory.clone(),
         project_group: project_group_from_dir(directory.as_deref().unwrap_or_default()),
+        parent_session_id,
         created_at,
         last_active_at: updated_at.or(created_at),
         source_path: Some(path.to_string_lossy().to_string()),
@@ -1655,6 +1680,60 @@ mod tests {
         assert_eq!(
             by_id["ses_2"].resume_command.as_deref(),
             Some("opencode --session ses_2")
+        );
+    }
+
+    #[test]
+    fn scan_sessions_reads_parent_id_from_sqlite_and_json() {
+        // OpenCode records a subagent run as its own session with a parent:
+        // SQLite stores it as `parent_id`, the legacy JSON files as `parentID`.
+        // The sidebar nests those under the conversation that spawned them.
+        let _guard = opencode_env_lock().lock().unwrap();
+        let dir = tempdir().unwrap();
+        #[allow(deprecated)]
+        std::env::set_var("XDG_DATA_HOME", dir.path());
+
+        let base = dir.path().join("opencode");
+        let storage = base.join("storage");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let conn = Connection::open(base.join("opencode.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT NOT NULL, directory TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, parent_id TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session (id, title, directory, time_created, time_updated, parent_id) VALUES ('ses_root','Root','/tmp/p',1000,2000,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session (id, title, directory, time_created, time_updated, parent_id) VALUES ('ses_kid','Kid','/tmp/p',1100,2100,'ses_root')",
+            [],
+        )
+        .unwrap();
+
+        write_file(
+            &storage.join("session/project-1/ses_json_kid.json"),
+            r#"{"id":"ses_json_kid","title":"Json Kid","parentID":"ses_json_root","directory":"/tmp/q","time":{"created":1000,"updated":1500}}"#,
+        );
+
+        let sessions = scan_sessions();
+        #[allow(deprecated)]
+        std::env::remove_var("XDG_DATA_HOME");
+
+        let by_id: HashMap<String, SessionMeta> = sessions
+            .iter()
+            .map(|s| (s.session_id.clone(), s.clone()))
+            .collect();
+        assert_eq!(by_id["ses_root"].parent_session_id, None);
+        assert_eq!(
+            by_id["ses_kid"].parent_session_id.as_deref(),
+            Some("ses_root")
+        );
+        assert_eq!(
+            by_id["ses_json_kid"].parent_session_id.as_deref(),
+            Some("ses_json_root")
         );
     }
 

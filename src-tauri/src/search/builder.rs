@@ -191,6 +191,7 @@ mod tests {
             summary: None,
             project_dir: None,
             project_group: None,
+            parent_session_id: None,
             created_at: Some(1_700_000_000_000),
             last_active_at: Some(1_700_000_000_000),
             source_path: Some(path.to_string()),

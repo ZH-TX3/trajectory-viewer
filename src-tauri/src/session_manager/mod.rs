@@ -51,6 +51,11 @@ pub struct SessionMeta {
     pub project_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_group: Option<String>,
+    /// The session that spawned this one, when the tool records subagent
+    /// sessions as their own rows (OpenCode's `parent_id`). Absent for a
+    /// top-level conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -4,7 +4,7 @@
 // Right panel: Messages/Trajectory tabs.
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import type { FC } from 'react';
+import type { FC, ReactNode } from 'react';
 import { api } from '../api';
 import { TrajectoryView } from './TrajectoryView';
 import { TrajectoryErrorBoundary } from './TrajectoryErrorBoundary';
@@ -17,6 +17,7 @@ import type { ProviderCommand, SessionMeta, SessionMessage, TrajectoryData } fro
 import { cn } from '../lib/utils';
 import { isInjectedContext, isTaskNotification, parseTaskNotification, resumeCommandText } from '../utils/format';
 import { deriveOutline } from '../utils/outline';
+import { nestByParent, rootKeyBySession } from '../utils/sessionTree';
 import { remapWheelToHorizontal } from '../utils/scroll';
 import {
   ClaudeMark, CodexMark, DshMark, OpenCodeLogoDarkAware,
@@ -187,6 +188,8 @@ export function SessionBrowser({ onOpenFile, enabledProviders, providerOrder = [
     return (first ?? 'all') as ProviderFilter;
   });
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  // Parent session key → its subagent sessions are shown under it.
+  const [expandedChildren, setExpandedChildren] = useState<Set<string>>(new Set());
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
@@ -323,10 +326,37 @@ export function SessionBrowser({ onOpenFile, enabledProviders, providerOrder = [
     return list.filter((s) => s.providerId === providerFilter);
   }, [sessions, providerFilter, enabledProviders]);
 
+  // Subagent sessions (OpenCode records each run as a child session) hang
+  // under the conversation that spawned them instead of sitting in the list
+  // beside it — one conversation used to read as dozens of sibling rows.
+  const sessionTree = useMemo(() => nestByParent(filteredSessions), [filteredSessions]);
+
   // Group by project directory
   const groupedSessions = useMemo(() => {
-    return groupByProject(filteredSessions, providerFilter, providerOrder);
-  }, [filteredSessions, providerFilter, providerOrder]);
+    return groupByProject(sessionTree.roots, providerFilter, providerOrder);
+  }, [sessionTree, providerFilter, providerOrder]);
+
+  // Session key → the directory it belongs to. Search hits carry only text, so
+  // this is what lets a result show which project it came from before opening.
+  const projectBySessionKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of sessions) {
+      const dir = s.projectDir ?? s.projectGroup;
+      if (dir) map.set(`${s.providerId}::${s.sessionId}`, dir);
+    }
+    return map;
+  }, [sessions]);
+
+  // Search results fold a subagent session's hits into the parent conversation
+  // that spawned it, same as the sidebar list does.
+  const searchRootByKey = useMemo(() => rootKeyBySession(sessions), [sessions]);
+  const searchTitleByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of sessions) {
+      map.set(`${s.providerId}::${s.sessionId}`, sessionTitle(s));
+    }
+    return map;
+  }, [sessions, customTitles]);
 
   // Auto-expand the first group when the filter changes (a different provider
   // shows a different project list), and on first load.
@@ -640,6 +670,129 @@ export function SessionBrowser({ onOpenFile, enabledProviders, providerOrder = [
     });
   }, []);
 
+  const toggleChildren = useCallback((key: string) => {
+    setExpandedChildren((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  // A child opened from search (or resumed elsewhere) must be visible in the
+  // list, so its ancestors expand rather than leaving the selection hidden.
+  useEffect(() => {
+    if (!selectedKey) return;
+    const chain: string[] = [];
+    let cur = sessionTree.byKey.get(selectedKey);
+    for (let hops = 0; cur?.parentSessionId && hops <= sessionTree.byKey.size; hops += 1) {
+      const pk = `${cur.providerId}::${cur.parentSessionId}`;
+      if (!sessionTree.byKey.has(pk)) break;
+      chain.push(pk);
+      cur = sessionTree.byKey.get(pk);
+    }
+    if (chain.length === 0) return;
+    setExpandedChildren((prev) => {
+      const next = new Set(prev);
+      for (const k of chain) next.add(k);
+      return next;
+    });
+  }, [selectedKey, sessionTree]);
+
+  // One session row; subagent sessions (OpenCode records each run as a child
+  // session) hang underneath the session that spawned them.
+  const renderSessionRow = (session: SessionMeta, depth: number): ReactNode => {
+    const key = `${session.providerId}::${session.sessionId}`;
+    const isSelected = key === selectedKey;
+    const children = sessionTree.childrenByParent.get(key) ?? [];
+    const childrenOpen = expandedChildren.has(key);
+    return (
+      <div key={key}>
+        <div
+          onClick={() => handleSelectSession(key)}
+          style={depth > 0 ? { paddingLeft: 28 + depth * 14 } : undefined}
+          className={`
+            relative group flex items-start gap-2 ${depth > 0 ? 'pr-6 py-1.5' : 'pl-7 pr-6 py-2'} cursor-pointer transition-all
+            ${isSelected
+              ? 'bg-blue-100 dark:bg-blue-900/50 border-l-[3px] border-blue-500 dark:border-blue-400 font-medium text-blue-900 dark:text-blue-100'
+              : 'hover:bg-muted/60 border-l-2 border-transparent'
+            }
+          `}
+        >
+          {/* Provider icon */}
+          <div className={`shrink-0 mt-0.5 ${providerIcon(session.providerId)}`}>
+            {providerGlyph(session.providerId)}
+          </div>
+
+          <div className="flex-1 min-w-0">
+            {renameFor === key ? (
+              <input
+                value={renameText}
+                onChange={(e) => setRenameText(e.target.value)}
+                onBlur={commitRename}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitRename();
+                  else if (e.key === 'Escape') setRenameFor(null);
+                }}
+                autoFocus
+                placeholder="Session title"
+                className="w-full text-xs bg-muted/40 rounded px-1 py-0.5 outline-none border border-border/40"
+              />
+            ) : (
+              <div className={`${depth > 0 ? 'text-[11px]' : 'text-xs'} font-medium truncate`}>
+                {sessionTitle(session)}
+              </div>
+            )}
+            {session.summary && (
+              <div className="text-[10px] text-muted-foreground/60 truncate mt-0.5">
+                {session.summary}
+              </div>
+            )}
+            <div className="text-[10px] text-muted-foreground/60 flex items-center gap-1 mt-0.5">
+              <Clock className="size-2.5 shrink-0" />
+              <span className="truncate">{formatTime(session.lastActiveAt ?? session.createdAt)}</span>
+              {children.length > 0 && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); toggleChildren(key); }}
+                  title={`${children.length} sub-session${children.length === 1 ? '' : 's'}`}
+                  className="shrink-0 ml-1 inline-flex items-center gap-0.5 px-1 rounded hover:bg-muted/60 hover:text-foreground transition-colors"
+                >
+                  {childrenOpen
+                    ? <ChevronDown className="size-2.5" />
+                    : <ChevronRight className="size-2.5" />}
+                  {children.length}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Row actions (hover) */}
+          <div className="absolute right-1 top-1 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-0.5">
+            <button
+              onClick={(e) => { e.stopPropagation(); startRename(key, session); }}
+              title="Rename"
+              className="p-1 rounded hover:bg-muted/60 text-muted-foreground hover:text-foreground"
+            >
+              <Pencil className="size-3" />
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setPendingDeleteSession(session);
+              }}
+              title="Delete this conversation"
+              className="p-1 rounded text-red-500 hover:text-red-600 hover:bg-red-500/10 transition-colors"
+            >
+              <Trash2 className="size-3" />
+            </button>
+          </div>
+        </div>
+
+        {childrenOpen && children.map((child) => renderSessionRow(child, depth + 1))}
+      </div>
+    );
+  };
+
   const startRename = useCallback((key: string, session: SessionMeta) => {
     setRenameText(sessionTitle(session));
     setRenameFor(key);
@@ -942,6 +1095,9 @@ export function SessionBrowser({ onOpenFile, enabledProviders, providerOrder = [
           query={searchQuery}
           onQueryChange={setSearchQuery}
           onOpenResult={handleOpenSearchResult}
+          projectByKey={projectBySessionKey}
+          rootByKey={searchRootByKey}
+          titleByKey={searchTitleByKey}
         >
         {/* Grouped session list */}
         <div className="flex-1 overflow-auto">
@@ -1002,77 +1158,7 @@ export function SessionBrowser({ onOpenFile, enabledProviders, providerOrder = [
                     })()}
 
                     {/* Sessions in group */}
-                    {isExpanded && group.sessions.map((session) => {
-                      const key = `${session.providerId}::${session.sessionId}`;
-                      const isSelected = key === selectedKey;
-                      return (
-                        <div
-                          key={key}
-                          onClick={() => handleSelectSession(key)}
-                          className={`
-                            relative group flex items-start gap-2 pl-7 pr-6 py-2 cursor-pointer transition-all
-                            ${isSelected
-                              ? 'bg-blue-100 dark:bg-blue-900/50 border-l-[3px] border-blue-500 dark:border-blue-400 font-medium text-blue-900 dark:text-blue-100'
-                              : 'hover:bg-muted/60 border-l-2 border-transparent'
-                            }
-                          `}
-                        >
-                          {/* Provider icon */}
-                          <div className={`shrink-0 mt-0.5 ${providerIcon(session.providerId)}`}>
-                            {providerGlyph(session.providerId)}
-                          </div>
-
-                          <div className="flex-1 min-w-0">
-                            {renameFor === key ? (
-                              <input
-                                value={renameText}
-                                onChange={(e) => setRenameText(e.target.value)}
-                                onBlur={commitRename}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') commitRename();
-                                  else if (e.key === 'Escape') setRenameFor(null);
-                                }}
-                                autoFocus
-                                placeholder="Session title"
-                                className="w-full text-xs bg-muted/40 rounded px-1 py-0.5 outline-none border border-border/40"
-                              />
-                            ) : (
-                              <div className="text-xs font-medium truncate">{sessionTitle(session)}</div>
-                            )}
-                            {session.summary && (
-                              <div className="text-[10px] text-muted-foreground/60 truncate mt-0.5">
-                                {session.summary}
-                              </div>
-                            )}
-                            <div className="text-[10px] text-muted-foreground/60 flex items-center gap-1 mt-0.5">
-                              <Clock className="size-2.5 shrink-0" />
-                              <span className="truncate">{formatTime(session.lastActiveAt ?? session.createdAt)}</span>
-                            </div>
-                          </div>
-
-                          {/* Row actions (hover) */}
-                          <div className="absolute right-1 top-1 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-0.5">
-                            <button
-                              onClick={(e) => { e.stopPropagation(); startRename(key, session); }}
-                              title="Rename"
-                              className="p-1 rounded hover:bg-muted/60 text-muted-foreground hover:text-foreground"
-                            >
-                              <Pencil className="size-3" />
-                            </button>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPendingDeleteSession(session);
-                              }}
-                              title="Delete this conversation"
-                              className="p-1 rounded text-red-500 hover:text-red-600 hover:bg-red-500/10 transition-colors"
-                            >
-                              <Trash2 className="size-3" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {isExpanded && group.sessions.map((session) => renderSessionRow(session, 0))}
                   </div>
                 );
               })}

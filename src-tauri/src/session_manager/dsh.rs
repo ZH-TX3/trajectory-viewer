@@ -74,6 +74,7 @@ impl SessionProvider for DshProvider {
             summary: None,
             project_dir,
             project_group,
+            parent_session_id: None,
             created_at,
             last_active_at: created_at,
             source_path: Some(path.to_string_lossy().to_string()),

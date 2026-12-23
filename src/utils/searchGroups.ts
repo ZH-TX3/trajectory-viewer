@@ -6,19 +6,39 @@
 
 import type { SearchHit, SearchSessionGroup } from '../types';
 
+export interface GroupOptions {
+  /** Session key → the top-level conversation it belongs to (subagent
+   *  sessions resolve to their parent). Hits keep their own session on them,
+   *  so opening a hit still lands in the session the message lives in. */
+  rootOf?: (sessionKey: string) => string;
+  /** Session key → display title, used for the group heading when the group
+   *  is keyed by a parent the hits themselves don't carry a title for. */
+  titleOf?: (sessionKey: string) => string | null | undefined;
+}
+
 /** Collapse hits into one group per conversation, newest match first. */
-export function groupHitsBySession(hits: readonly SearchHit[]): SearchSessionGroup[] {
+export function groupHitsBySession(
+  hits: readonly SearchHit[],
+  options: GroupOptions = {},
+): SearchSessionGroup[] {
+  const { rootOf, titleOf } = options;
   const byKey = new Map<string, SearchSessionGroup>();
 
   for (const hit of hits) {
+    const groupKey = rootOf?.(hit.sessionKey) ?? hit.sessionKey;
     const ts = hit.ts ?? null;
-    const existing = byKey.get(hit.sessionKey);
+    const existing = byKey.get(groupKey);
     if (existing === undefined) {
-      byKey.set(hit.sessionKey, {
-        sessionKey: hit.sessionKey,
-        provider: hit.provider,
-        sessionId: hit.sessionId,
-        title: hit.title,
+      // A hit from a child session is grouped under its parent, so the group's
+      // identity comes from the parent key and its title from the lookup.
+      const ownProvider = groupKey === hit.sessionKey;
+      const sep = groupKey.indexOf('::');
+      const lookedUpTitle = titleOf?.(groupKey);
+      byKey.set(groupKey, {
+        sessionKey: groupKey,
+        provider: ownProvider || sep < 0 ? hit.provider : groupKey.slice(0, sep),
+        sessionId: ownProvider || sep < 0 ? hit.sessionId : groupKey.slice(sep + 2),
+        title: lookedUpTitle || (ownProvider ? hit.title : ''),
         latestTs: ts,
         hits: [hit],
       });
@@ -29,8 +49,10 @@ export function groupHitsBySession(hits: readonly SearchHit[]): SearchSessionGro
     if (ts !== null && (existing.latestTs === null || ts > existing.latestTs)) {
       existing.latestTs = ts;
     }
-    // Some providers leave the title blank; adopt a sibling's if we have none.
-    if (existing.title === '' && hit.title !== '') {
+    // Some providers leave the title blank; adopt a sibling's if we have none
+    // — but only a sibling of the same session, never a subagent's title for
+    // its parent's heading.
+    if (existing.title === '' && hit.sessionKey === groupKey && hit.title !== '') {
       existing.title = hit.title;
     }
   }

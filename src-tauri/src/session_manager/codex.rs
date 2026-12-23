@@ -104,6 +104,7 @@ impl SessionProvider for CodexProvider {
             summary: summary.map(|text| truncate(&text, 160)),
             project_dir,
             project_group: project_group(path),
+            parent_session_id: None,
             created_at,
             last_active_at,
             source_path: Some(path.to_string_lossy().to_string()),

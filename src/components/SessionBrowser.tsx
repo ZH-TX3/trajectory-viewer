@@ -350,6 +350,16 @@ export function SessionBrowser({ onOpenFile, enabledProviders, providerOrder = [
   // Search results fold a subagent session's hits into the parent conversation
   // that spawned it, same as the sidebar list does.
   const searchRootByKey = useMemo(() => rootKeyBySession(sessions), [sessions]);
+
+  // Stable identity for the search's provider filter. An inline array literal
+  // is a new object on every render, which re-ran SidebarSearch's search effect
+  // on every parent render — every keystroke re-armed the debounce and flipped
+  // the spinner back on.
+  const searchProviders = useMemo<readonly string[]>(
+    () => (providerFilter === 'all' ? [] : [providerFilter]),
+    [providerFilter],
+  );
+
   const searchTitleByKey = useMemo(() => {
     const map = new Map<string, string>();
     for (const s of sessions) {
@@ -1091,7 +1101,7 @@ export function SessionBrowser({ onOpenFile, enabledProviders, providerOrder = [
 
         {/* Session list — replaced by grouped search results while a query is active */}
         <SidebarSearch
-          providers={providerFilter === 'all' ? [] : [providerFilter]}
+          providers={searchProviders}
           query={searchQuery}
           onQueryChange={setSearchQuery}
           onOpenResult={handleOpenSearchResult}

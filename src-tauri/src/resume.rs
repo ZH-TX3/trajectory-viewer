@@ -249,16 +249,18 @@ enum Launcher {
 ///
 /// A name like `cc` is often a shell function rather than a program: it lives
 /// in a profile, so `where`/`which` cannot see it and only an interactive
-/// shell can run it.
+/// shell can run it. The same is true the other way round on macOS: a CLI
+/// installed under nvm is only on a login shell's PATH, not the one a GUI app
+/// inherits from launchd.
 fn classify(command: &str) -> Launcher {
-    classify_with(command, shell_knows, which)
+    classify_with(command, shell_resolves, which)
 }
 
 /// `classify` with its two lookups passed in, so the precedence can be tested
-/// without spawning a shell.
+/// without spawning a shell. A probe that could not run answers `None`.
 fn classify_with(
     command: &str,
-    shell_knows: impl Fn(&str) -> bool,
+    shell_resolves: impl Fn(&str) -> Option<Launcher>,
     on_path: impl Fn(&str) -> bool,
 ) -> Launcher {
     if command.trim().is_empty() {
@@ -272,30 +274,34 @@ fn classify_with(
             Launcher::Missing
         };
     }
-    // POSIX: the shell goes first, because an alias or function beats PATH when
-    // the user types the name. Checking PATH first sent `cc` to /usr/bin/cc
-    // (clang) on macOS, which always exists, so the alias was never reached.
-    if cfg!(not(windows)) && shell_knows(command) {
-        return Launcher::ShellAlias;
+    if cfg!(windows) {
+        // PATH first on Windows, so a plain program never pays for a PowerShell
+        // profile load (~1s).
+        if on_path(command) {
+            return Launcher::Direct;
+        }
+        return shell_resolves(command).unwrap_or(Launcher::Missing);
+    }
+    // POSIX: the login shell is the authority, for two things a PATH scan
+    // cannot serve. It sees CLIs a GUI app's PATH does not — nvm's node bin dir
+    // reaches PATH only from the profile — and it knows an alias outranks a
+    // same-named program (the user's `cc` wrapper, not /usr/bin/cc clang).
+    if let Some(launcher) = shell_resolves(command) {
+        return launcher;
     }
     if on_path(command) {
         return Launcher::Direct;
     }
-    // Windows keeps PATH first, so a plain program never pays for a PowerShell
-    // profile load (~1s).
-    if cfg!(windows) && shell_knows(command) {
-        return Launcher::ShellAlias;
-    }
     Launcher::Missing
 }
 
-/// Whether the user's shell resolves `command` to something that is not a file
-/// on PATH: an alias or function on POSIX, anything PowerShell finds on Windows.
+/// How the user's login shell resolves `command`, or `None` when it resolves
+/// nothing (or the probe could not run).
 ///
 /// Only this lookup is cached, because only it costs a process spawn. A PATH scan
 /// is cheap enough to redo, and redoing it means a tool installed while the app
 /// is running still shows up.
-fn shell_knows(command: &str) -> bool {
+fn shell_resolves(command: &str) -> Option<Launcher> {
     let cache = shell_lookup_cache();
     let mut cache = cache
         .lock()
@@ -310,9 +316,11 @@ fn shell_knows(command: &str) -> bool {
 /// Resolving an alias means starting an interactive shell with the user's
 /// profile loaded, which measured ~1s per call. The settings pane asks for
 /// every provider at once, so without this each open cost seconds.
-fn shell_lookup_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
-        std::sync::OnceLock::new();
+fn shell_lookup_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, Option<Launcher>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<Launcher>>>,
+    > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -372,21 +380,61 @@ pub fn all_command_status() -> Vec<ProviderCommand> {
         .collect()
 }
 
-/// Whether an interactive shell can resolve `command` (i.e. it is an alias or
-/// function defined in the user's profile).
+/// Whether an interactive shell can resolve `command`, and how.
+///
+/// Windows has no alias-vs-program distinction to make here: a program on PATH
+/// is classified Direct before this runs, so PowerShell answering at all means
+/// the name resolves to a shell-only thing — an alias, a function, or a
+/// builtin. `None` when it resolves nothing.
 #[cfg(windows)]
-fn resolves_in_shell(command: &str) -> bool {
+fn resolves_in_shell(command: &str) -> Option<Launcher> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // Deliberately WITHOUT -NoProfile: the whole point is to load it.
-    std::process::Command::new(powershell_program())
+    let found = std::process::Command::new(powershell_program())
         .args(["-Command", &format!("Get-Command {command}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    found.then_some(Launcher::ShellAlias)
+}
+
+/// POSIX shells load aliases only in interactive mode, so probe through a
+/// login interactive shell.
+///
+/// The answer matters on macOS for a second reason: a GUI app inherits
+/// launchd's PATH (`/usr/bin:/bin:/usr/sbin:/sbin` plus `/usr/local/bin`), so
+/// anything installed under nvm — codex, dsh-tui, opencode, claude — is not on
+/// it, and only the login shell's profile puts it there. The profile is also
+/// what defines an alias, so this one spawn answers both questions.
+#[cfg(not(windows))]
+fn resolves_in_shell(command: &str) -> Option<Launcher> {
+    let shell = login_shell();
+    let output = std::process::Command::new(shell)
+        .args(["-lic", &format!("command -v {command}")])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    classify_shell_answer(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Read the answer `command -v` printed. A file prints an absolute path; an
+/// alias, function or builtin prints something else (`alias cc=...`, or the
+/// bare name). Profile scripts may print banners, so only the last non-empty
+/// line is the answer.
+#[cfg(not(windows))]
+fn classify_shell_answer(stdout: &str) -> Option<Launcher> {
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())?;
+    if line.starts_with('/') {
+        return Some(Launcher::Direct);
+    }
+    Some(Launcher::ShellAlias)
 }
 
 /// The user's login shell, used for probing and for running an alias.
@@ -441,34 +489,6 @@ fn posix_command_line(
     // CLI exits, taking the conversation's output with it.
     line.push_str(&format!("; exec {}", shell_quote(shell)));
     line
-}
-
-/// POSIX shells load aliases only in interactive mode, so probe through a
-/// login interactive shell.
-#[cfg(not(windows))]
-fn resolves_in_shell(command: &str) -> bool {
-    let shell = login_shell();
-    let Ok(output) = std::process::Command::new(shell)
-        .args(["-lic", &format!("command -v {command}")])
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    answers_as_alias(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// Read the answer `command -v` printed. A file prints an absolute path; an
-/// alias, function or builtin prints something else (`alias cc=...`, or the
-/// bare name). Profile scripts may print banners, so only the last non-empty
-/// line is the answer.
-#[cfg(not(windows))]
-fn answers_as_alias(stdout: &str) -> bool {
-    stdout
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .is_some_and(|line| !line.starts_with('/'))
 }
 
 /// Expand `%NAME%` references inside a PATH entry.
@@ -1455,28 +1475,57 @@ mod tests {
     #[test]
     #[cfg(not(windows))]
     fn a_shell_alias_beats_the_same_name_on_path() {
+        let shell_says = |launcher| move |_: &str| Some(launcher);
         assert_eq!(
-            classify_with("cc", |_| true, |_| true),
+            classify_with("cc", shell_says(Launcher::ShellAlias), |_| true),
             Launcher::ShellAlias
         );
-        assert_eq!(classify_with("cc", |_| false, |_| true), Launcher::Direct);
-        assert_eq!(classify_with("cc", |_| false, |_| false), Launcher::Missing);
+        assert_eq!(
+            classify_with("cc", shell_says(Launcher::Direct), |_| true),
+            Launcher::Direct
+        );
+        assert_eq!(classify_with("cc", |_| None, |_| true), Launcher::Direct);
+        assert_eq!(classify_with("cc", |_| None, |_| false), Launcher::Missing);
+    }
+
+    // Regression: a CLI installed under nvm is on the login shell's PATH but
+    // not on the one a GUI app inherits from launchd, so a PATH scan alone
+    // reported codex / dsh-tui / opencode / claude as missing.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_login_shell_finds_a_cli_the_gui_path_does_not_carry() {
+        assert_eq!(
+            classify_with("codex", |_| Some(Launcher::Direct), |_| false),
+            Launcher::Direct
+        );
     }
 
     #[test]
     #[cfg(not(windows))]
     fn the_shell_answer_is_read_from_its_last_line() {
         // A file is reported by its absolute path.
-        assert!(!answers_as_alias("/usr/bin/cc\n"));
+        assert_eq!(
+            classify_shell_answer("/usr/bin/cc\n"),
+            Some(Launcher::Direct)
+        );
         // An alias prints its definition, a function or builtin its bare name.
-        assert!(answers_as_alias("alias cc='claude'\n"));
-        assert!(answers_as_alias("cc\n"));
+        assert_eq!(
+            classify_shell_answer("alias cc='claude'\n"),
+            Some(Launcher::ShellAlias)
+        );
+        assert_eq!(classify_shell_answer("cc\n"), Some(Launcher::ShellAlias));
         // Nothing found prints nothing.
-        assert!(!answers_as_alias(""));
-        assert!(!answers_as_alias("  \n\n"));
+        assert_eq!(classify_shell_answer(""), None);
+        assert_eq!(classify_shell_answer("  \n\n"), None);
         // A profile that prints a banner must not hide the real answer.
-        assert!(!answers_as_alias("Welcome back\n/usr/bin/cc\n"));
-        assert!(answers_as_alias("Welcome back\nalias cc='claude'\n"));
+        assert_eq!(
+            classify_shell_answer("Welcome back\n/usr/bin/cc\n"),
+            Some(Launcher::Direct)
+        );
+        assert_eq!(
+            classify_shell_answer("Welcome back\nalias cc='claude'\n"),
+            Some(Launcher::ShellAlias)
+        );
     }
 
     #[test]
